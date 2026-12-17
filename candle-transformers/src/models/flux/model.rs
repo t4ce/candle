@@ -1,6 +1,41 @@
 use candle::{DType, IndexOp, Result, Tensor, D};
 use candle_nn::{LayerNorm, Linear, RmsNorm, VarBuilder};
 
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// External bidirectional FlashAttention callback for FLUX DiT blocks.
+/// `q`, `k`, `v`, and `out` are contiguous `[heads, seq_len, head_dim]` FP32 slices.
+/// Return `true` if `out` was filled, or `false` to fall back to CPU attention.
+pub type ExternalFlashAttnRunner = fn(
+    heads: usize,
+    seq_len: usize,
+    head_dim: usize,
+    scale: f32,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+) -> bool;
+
+static EXTERNAL_FLASH_ATTN_RUNNER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_external_flash_attn_runner(runner: Option<ExternalFlashAttnRunner>) {
+    let ptr = match runner {
+        Some(f) => f as *mut (),
+        None => std::ptr::null_mut(),
+    };
+    EXTERNAL_FLASH_ATTN_RUNNER.store(ptr, Ordering::Release);
+}
+
+fn external_flash_attn_runner() -> Option<ExternalFlashAttnRunner> {
+    let ptr = EXTERNAL_FLASH_ATTN_RUNNER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut (), ExternalFlashAttnRunner>(ptr) })
+    }
+}
+
 // https://github.com/black-forest-labs/flux/blob/727e3a71faf37390f318cf9434f0939653302b60/src/flux/model.py#L12
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -64,6 +99,56 @@ fn layer_norm(dim: usize, vb: VarBuilder) -> Result<LayerNorm> {
 fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let dim = q.dim(D::Minus1)?;
     let scale_factor = 1.0 / (dim as f64).sqrt();
+    if let Some(runner) = external_flash_attn_runner() {
+        if q.rank() == 4
+            && k.rank() == 4
+            && v.rank() == 4
+            && q.dtype() == DType::F32
+            && k.dtype() == DType::F32
+            && v.dtype() == DType::F32
+        {
+            let (b, h, s, d) = q.dims4()?;
+            if b == 1 && d == 128 && k.dims4()? == (1, h, s, d) && v.dims4()? == (1, h, s, d) {
+                let q_c = q.contiguous()?;
+                let k_c = k.contiguous()?;
+                // SingleStreamBlock passes a strided transpose view for `v`.
+                let v_c = v.contiguous()?;
+                let gpu_out = {
+                    let (qs, ql) = q_c.storage_and_layout();
+                    let (ks, kl) = k_c.storage_and_layout();
+                    let (vs, vl) = v_c.storage_and_layout();
+                    match (
+                        (&*qs, ql.contiguous_offsets()),
+                        (&*ks, kl.contiguous_offsets()),
+                        (&*vs, vl.contiguous_offsets()),
+                    ) {
+                        (
+                            (candle::Storage::Cpu(candle::CpuStorage::F32(qb)), Some((q0, q1))),
+                            (candle::Storage::Cpu(candle::CpuStorage::F32(kb)), Some((k0, k1))),
+                            (candle::Storage::Cpu(candle::CpuStorage::F32(vb)), Some((v0, v1))),
+                        ) => {
+                            let mut out = vec![0f32; h * s * d];
+                            runner(
+                                h,
+                                s,
+                                d,
+                                scale_factor as f32,
+                                &qb[q0..q1],
+                                &kb[k0..k1],
+                                &vb[v0..v1],
+                                &mut out,
+                            )
+                            .then_some(out)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(out) = gpu_out {
+                    return Tensor::from_vec(out, (1, h, s, d), q.device());
+                }
+            }
+        }
+    }
     if q.rank() == 4 {
         let (_b, h, s, _d) = q.dims4()?;
         // Avoid allocating multi-GiB [b * h, s, s] attention matrices at 1024x1024+
