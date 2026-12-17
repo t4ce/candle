@@ -38,6 +38,7 @@ pub trait WithForward {
 }
 
 pub mod autoencoder;
+pub mod klein;
 pub mod model;
 pub mod quantized_model;
 pub mod sampling;

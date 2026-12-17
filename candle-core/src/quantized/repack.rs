@@ -2,7 +2,51 @@
 use super::GgmlDType;
 use super::QuantizedType;
 use crate::Result;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::OnceLock;
+
+static X86_REPACK_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_x86_repack_cache_enabled(enabled: bool) {
+    X86_REPACK_CACHE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn x86_repack_cache_enabled() -> bool {
+    X86_REPACK_CACHE_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn x86_simd_level_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::repack_x86::level_name()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        "non-x86_64"
+    }
+}
+
+pub type ExternalRangeRunner =
+    fn(total_units: usize, ctx_heap_ptr: usize, run_range: fn(usize, std::ops::Range<usize>));
+
+static EXTERNAL_RANGE_RUNNER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_external_range_runner(runner: Option<ExternalRangeRunner>) {
+    let ptr = match runner {
+        Some(f) => f as *mut (),
+        None => std::ptr::null_mut(),
+    };
+    EXTERNAL_RANGE_RUNNER.store(ptr, Ordering::Release);
+}
+
+pub(crate) fn external_range_runner() -> Option<ExternalRangeRunner> {
+    let ptr = EXTERNAL_RANGE_RUNNER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut (), ExternalRangeRunner>(ptr) })
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 use super::k_quants::{BlockQ4K, BlockQ4_0, QK4_0};
@@ -256,22 +300,51 @@ pub(crate) fn try_matmul_f32(
     #[cfg(target_arch = "x86_64")]
     {
         let (m, k, n) = mkn;
+        if storage.packed_q8_0_bytes().is_some() {
+            storage.matmul_t(mkn, lhs, dst)?;
+            return Ok(true);
+        }
         if !super::repack_x86::select(storage.dtype(), m, n, k) {
             return Ok(false);
         }
         let dtype = storage.dtype();
-        let lhs_q = super::repack_x86::quantize_lhs(lhs, m, k);
-        if m >= 32 && dtype == super::GgmlDType::Q4K && super::repack_x86::amx_available() {
-            let tiles = packed
-                .x86_amx
-                .get_or_init(|| super::repack_x86::pack_q4k_amx(storage, n, k));
-            super::repack_x86::matmul_amx_q4k(tiles, &lhs_q, m, k, n, dst);
+        if dtype == super::GgmlDType::Q8_0 {
+            let lhs_q = super::repack_x86::quantize_lhs_q8_0(lhs, m, k);
+            if x86_repack_cache_enabled() {
+                let tiles = packed
+                    .x86
+                    .get_or_init(|| super::repack_x86::pack(dtype, storage, n, k));
+                if let super::repack_x86::PackedX86::Q8_0(t) = tiles {
+                    super::repack_x86::matmul_q8_0_tiles(t, &lhs_q, m, k, n, dst);
+                }
+            } else {
+                let tiles = super::repack_x86::pack_q8_0_vec(storage, n, k);
+                super::repack_x86::matmul_q8_0_tiles(&tiles, &lhs_q, m, k, n, dst);
+            }
             return Ok(true);
         }
-        let tiles = packed
-            .x86
-            .get_or_init(|| super::repack_x86::pack(dtype, storage, n, k));
-        super::repack_x86::matmul_tiles(tiles, &lhs_q, m, k, n, dst);
+        let lhs_q = super::repack_x86::quantize_lhs(lhs, m, k);
+        if m >= 32 && dtype == super::GgmlDType::Q4K && super::repack_x86::amx_available() {
+            if x86_repack_cache_enabled() {
+                let tiles = packed
+                    .x86_amx
+                    .get_or_init(|| super::repack_x86::pack_q4k_amx(storage, n, k));
+                super::repack_x86::matmul_amx_q4k(tiles, &lhs_q, m, k, n, dst);
+            } else {
+                let tiles = super::repack_x86::pack_q4k_amx(storage, n, k);
+                super::repack_x86::matmul_amx_q4k(&tiles, &lhs_q, m, k, n, dst);
+            }
+            return Ok(true);
+        }
+        if x86_repack_cache_enabled() {
+            let tiles = packed
+                .x86
+                .get_or_init(|| super::repack_x86::pack(dtype, storage, n, k));
+            super::repack_x86::matmul_tiles(tiles, &lhs_q, m, k, n, dst);
+        } else {
+            let tiles = super::repack_x86::pack(dtype, storage, n, k);
+            super::repack_x86::matmul_tiles(&tiles, &lhs_q, m, k, n, dst);
+        }
         Ok(true)
     }
 

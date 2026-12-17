@@ -19,11 +19,45 @@ pub struct VarBuilder {
 impl VarBuilder {
     pub fn from_gguf<P: AsRef<std::path::Path>>(p: P, device: &Device) -> Result<Self> {
         let mut file = std::fs::File::open(p)?;
-        let content = candle::quantized::gguf_file::Content::read(&mut file)?;
-        let mut data = std::collections::HashMap::new();
-        for tensor_name in content.tensor_infos.keys() {
-            let tensor = content.tensor(&mut file, tensor_name, device)?;
+        Self::from_gguf_reader(&mut file, device)
+    }
+
+    pub fn from_gguf_reader<R: std::io::Read + std::io::Seek>(
+        reader: &mut R,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::from_gguf_reader_with_progress(reader, device, |_, _, _| {})
+    }
+
+    pub fn from_gguf_reader_with_progress<R, F>(
+        reader: &mut R,
+        device: &Device,
+        mut on_tensor: F,
+    ) -> Result<Self>
+    where
+        R: std::io::Read + std::io::Seek,
+        F: FnMut(usize, usize, u64),
+    {
+        let content = candle::quantized::gguf_file::Content::read(reader)?;
+        let mut entries: Vec<(&String, u64, u64)> = content
+            .tensor_infos
+            .iter()
+            .map(|(name, info)| {
+                let elems = info.shape.elem_count();
+                let block = info.ggml_dtype.block_size();
+                let bytes = (elems / block * info.ggml_dtype.type_size()) as u64;
+                (name, info.offset, bytes)
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(_, offset, _)| *offset);
+        let total = entries.len();
+        let mut loaded_bytes = 0u64;
+        let mut data = std::collections::HashMap::with_capacity(total);
+        for (idx, (tensor_name, _, bytes)) in entries.into_iter().enumerate() {
+            let tensor = content.tensor(reader, tensor_name, device)?;
             data.insert(tensor_name.to_string(), Arc::new(tensor));
+            loaded_bytes = loaded_bytes.saturating_add(bytes);
+            on_tensor(idx + 1, total, loaded_bytes);
         }
         Ok(Self {
             data: Arc::new(data),
@@ -34,17 +68,7 @@ impl VarBuilder {
 
     pub fn from_gguf_buffer(buffer: &[u8], device: &Device) -> Result<Self> {
         let mut cursor = std::io::Cursor::new(buffer);
-        let content = candle::quantized::gguf_file::Content::read(&mut cursor)?;
-        let mut data = std::collections::HashMap::new();
-        for tensor_name in content.tensor_infos.keys() {
-            let tensor = content.tensor(&mut cursor, tensor_name, device)?;
-            data.insert(tensor_name.to_string(), Arc::new(tensor));
-        }
-        Ok(Self {
-            data: Arc::new(data),
-            path: Vec::new(),
-            device: device.clone(),
-        })
+        Self::from_gguf_reader(&mut cursor, device)
     }
 
     pub fn pp<S: ToString>(&self, s: S) -> Self {

@@ -675,3 +675,140 @@ pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32
         hsum_float_8(acc)
     }
 }
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn round_half_away_avx2(v: __m256, sign_mask: __m256) -> __m256i {
+    let abs_v = _mm256_andnot_ps(sign_mask, v);
+    let trunc_abs = _mm256_round_ps(abs_v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    let frac = _mm256_sub_ps(abs_v, trunc_abs);
+    let bump = _mm256_and_ps(
+        _mm256_cmp_ps(frac, _mm256_set1_ps(0.5), _CMP_GE_OQ),
+        _mm256_set1_ps(1.0),
+    );
+    let rounded = _mm256_or_ps(_mm256_add_ps(trunc_abs, bump), _mm256_and_ps(v, sign_mask));
+    _mm256_cvttps_epi32(rounded)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn quantize_row_q8_0(xs: &[f32], ys: &mut [BlockQ8_0]) {
+    debug_assert_eq!(xs.len(), ys.len() * QK8_0);
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let mut ptr = xs.as_ptr();
+    for y in ys.iter_mut() {
+        let v0 = _mm256_loadu_ps(ptr);
+        let v1 = _mm256_loadu_ps(ptr.add(8));
+        let v2 = _mm256_loadu_ps(ptr.add(16));
+        let v3 = _mm256_loadu_ps(ptr.add(24));
+        ptr = ptr.add(QK8_0);
+
+        let a01 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v0), _mm256_andnot_ps(sign_mask, v1));
+        let a23 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v2), _mm256_andnot_ps(sign_mask, v3));
+        let am = _mm256_max_ps(a01, a23);
+        let m128 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+        let m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        let m128 = _mm_max_ss(m128, _mm_movehdup_ps(m128));
+        let amax = _mm_cvtss_f32(m128);
+
+        let d = amax / 127.0f32;
+        y.d = f16::from_f32(d);
+        if d == 0.0f32 {
+            _mm256_storeu_si256(y.qs.as_mut_ptr() as *mut __m256i, _mm256_setzero_si256());
+            continue;
+        }
+        let id = _mm256_set1_ps(1.0f32 / d);
+        let q0 = round_half_away_avx2(_mm256_mul_ps(v0, id), sign_mask);
+        let q1 = round_half_away_avx2(_mm256_mul_ps(v1, id), sign_mask);
+        let q2 = round_half_away_avx2(_mm256_mul_ps(v2, id), sign_mask);
+        let q3 = round_half_away_avx2(_mm256_mul_ps(v3, id), sign_mask);
+        let p = _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3));
+        let q_bytes = _mm256_permutevar8x32_epi32(p, perm);
+        _mm256_storeu_si256(y.qs.as_mut_ptr() as *mut __m256i, q_bytes);
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn quantize_row_q8k(xs: &[f32], ys: &mut [BlockQ8K]) {
+    debug_assert_eq!(xs.len(), ys.len() * QK_K);
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let ones_u8 = _mm256_set1_epi8(1);
+    let ones_i16 = _mm256_set1_epi16(1);
+    for (i, y) in ys.iter_mut().enumerate() {
+        let base = xs.as_ptr().add(i * QK_K);
+        let mut amax = 0f32;
+        let mut max = 0f32;
+        // Find signed value with largest magnitude (matching ggml BlockQ8K::from_float tie rule).
+        let mut am_vec = _mm256_setzero_ps();
+        for c in (0..QK_K).step_by(8) {
+            let v = _mm256_loadu_ps(base.add(c));
+            am_vec = _mm256_max_ps(am_vec, _mm256_andnot_ps(sign_mask, v));
+        }
+        let m128 = _mm_max_ps(
+            _mm256_castps256_ps128(am_vec),
+            _mm256_extractf128_ps(am_vec, 1),
+        );
+        let m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        let m128 = _mm_max_ss(m128, _mm_movehdup_ps(m128));
+        let target_amax = _mm_cvtss_f32(m128);
+        if target_amax == 0f32 {
+            y.d = 0f32;
+            y.qs.fill(0);
+            y.bsums.fill(0);
+            continue;
+        }
+        for c in (0..QK_K).step_by(8) {
+            let v = _mm256_loadu_ps(base.add(c));
+            let mask = _mm256_movemask_ps(_mm256_cmp_ps(
+                _mm256_andnot_ps(sign_mask, v),
+                _mm256_set1_ps(target_amax),
+                _CMP_EQ_OQ,
+            ));
+            if mask != 0 {
+                let idx = c + mask.trailing_zeros() as usize;
+                amax = target_amax;
+                max = *base.add(idx);
+                break;
+            }
+        }
+        if amax == 0f32 {
+            y.d = 0f32;
+            y.qs.fill(0);
+            y.bsums.fill(0);
+            continue;
+        }
+        let iscale = -127f32 / max;
+        let v_iscale = _mm256_set1_ps(iscale);
+        for sub in 0..(QK_K / 32) {
+            let p_in = base.add(sub * 32);
+            let q0 = round_half_away_avx2(_mm256_mul_ps(_mm256_loadu_ps(p_in), v_iscale), sign_mask);
+            let q1 = round_half_away_avx2(
+                _mm256_mul_ps(_mm256_loadu_ps(p_in.add(8)), v_iscale),
+                sign_mask,
+            );
+            let q2 = round_half_away_avx2(
+                _mm256_mul_ps(_mm256_loadu_ps(p_in.add(16)), v_iscale),
+                sign_mask,
+            );
+            let q3 = round_half_away_avx2(
+                _mm256_mul_ps(_mm256_loadu_ps(p_in.add(24)), v_iscale),
+                sign_mask,
+            );
+            let p = _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3));
+            let q_bytes = _mm256_permutevar8x32_epi32(p, perm);
+            _mm256_storeu_si256(y.qs.as_mut_ptr().add(sub * 32) as *mut __m256i, q_bytes);
+
+            // Sum lower 16 i8s and upper 16 i8s into two i16 bsums.
+            let pairs16 = _mm256_maddubs_epi16(ones_u8, q_bytes);
+            let quads32 = _mm256_madd_epi16(pairs16, ones_i16);
+            let lo128 = _mm256_castsi256_si128(quads32);
+            let hi128 = _mm256_extracti128_si256(quads32, 1);
+            let s_lo = _mm_hadd_epi32(lo128, hi128);
+            let s_both = _mm_hadd_epi32(s_lo, s_lo);
+            y.bsums[sub * 2] = _mm_extract_epi32(s_both, 0) as i16;
+            y.bsums[sub * 2 + 1] = _mm_extract_epi32(s_both, 1) as i16;
+        }
+        y.d = 1.0 / iscale;
+    }
+}

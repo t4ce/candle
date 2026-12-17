@@ -64,6 +64,23 @@ fn layer_norm(dim: usize, vb: VarBuilder) -> Result<LayerNorm> {
 fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let dim = q.dim(D::Minus1)?;
     let scale_factor = 1.0 / (dim as f64).sqrt();
+    if q.rank() == 4 {
+        let (_b, h, s, _d) = q.dims4()?;
+        // Avoid allocating multi-GiB [b * h, s, s] attention matrices at 1024x1024+
+        // by iterating head-by-head cleanly with bit-identical results.
+        if h > 1 && s.saturating_mul(s).saturating_mul(h) > 48_000_000 {
+            let mut heads = Vec::with_capacity(h);
+            for head in 0..h {
+                let qh = q.narrow(1, head, 1)?.contiguous()?.flatten_to(1)?;
+                let kh = k.narrow(1, head, 1)?.contiguous()?.flatten_to(1)?;
+                let vh = v.narrow(1, head, 1)?.contiguous()?.flatten_to(1)?;
+                let attn_weights = (qh.matmul(&kh.t()?)? * scale_factor)?;
+                let attn_scores = candle_nn::ops::softmax_last_dim(&attn_weights)?.matmul(&vh)?;
+                heads.push(attn_scores.unsqueeze(1)?);
+            }
+            return Tensor::cat(&heads, 1);
+        }
+    }
     let mut batch_dims = q.dims().to_vec();
     batch_dims.pop();
     batch_dims.pop();

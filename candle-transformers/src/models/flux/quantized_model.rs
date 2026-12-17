@@ -414,11 +414,8 @@ impl Flux {
             final_layer,
         })
     }
-}
 
-impl super::WithForward for Flux {
-    #[allow(clippy::too_many_arguments)]
-    fn forward(
+    pub fn forward_with_progress<F>(
         &self,
         img: &Tensor,
         img_ids: &Tensor,
@@ -427,7 +424,11 @@ impl super::WithForward for Flux {
         timesteps: &Tensor,
         y: &Tensor,
         guidance: Option<&Tensor>,
-    ) -> Result<Tensor> {
+        mut on_progress: F,
+    ) -> Result<Tensor>
+    where
+        F: FnMut(&str, usize, usize),
+    {
         if txt.rank() != 3 {
             candle::bail!("unexpected shape for txt {:?}", txt.shape())
         }
@@ -450,16 +451,40 @@ impl super::WithForward for Flux {
         };
         let vec_ = (vec_ + y.apply(&self.vector_in))?;
 
+        let double_len = self.double_blocks.len();
+        let single_len = self.single_blocks.len();
+        let total_blocks = double_len + single_len;
+        on_progress("embed", 0, total_blocks);
+
         // Double blocks
-        for block in self.double_blocks.iter() {
-            (img, txt) = block.forward(&img, &txt, &vec_, &pe)?
+        for (idx, block) in self.double_blocks.iter().enumerate() {
+            (img, txt) = block.forward(&img, &txt, &vec_, &pe)?;
+            on_progress("double", idx + 1, double_len);
         }
         // Single blocks
         let mut img = Tensor::cat(&[&txt, &img], 1)?;
-        for block in self.single_blocks.iter() {
+        for (idx, block) in self.single_blocks.iter().enumerate() {
             img = block.forward(&img, &vec_, &pe)?;
+            on_progress("single", idx + 1, single_len);
         }
+        on_progress("final", total_blocks, total_blocks);
         let img = img.i((.., txt.dim(1)?..))?;
         self.final_layer.forward(&img, &vec_)
+    }
+}
+
+impl super::WithForward for Flux {
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        img: &Tensor,
+        img_ids: &Tensor,
+        txt: &Tensor,
+        txt_ids: &Tensor,
+        timesteps: &Tensor,
+        y: &Tensor,
+        guidance: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        self.forward_with_progress(img, img_ids, txt, txt_ids, timesteps, y, guidance, |_, _, _| {})
     }
 }

@@ -26,6 +26,51 @@ pub(crate) fn get() -> CpuFeatures {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn detect() -> CpuFeatures {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+        let max_leaf = __cpuid(0).eax;
+        if max_leaf < 1 {
+            return CpuFeatures::default();
+        }
+        let leaf1 = __cpuid(1);
+        let osxsave = leaf1.ecx & (1 << 27) != 0;
+        let avx_bit = leaf1.ecx & (1 << 28) != 0;
+        let xcr0 = if osxsave { unsafe { _xgetbv(0) } } else { 0 };
+        let ymm_ok = osxsave && avx_bit && (xcr0 & 0b0110) == 0b0110;
+        if !ymm_ok {
+            return CpuFeatures::default();
+        }
+        let fma = leaf1.ecx & (1 << 12) != 0;
+        let f16c = leaf1.ecx & (1 << 29) != 0;
+        let (avx2, avx512f, avx512bw, avx512vl, avx512vnni, avx512bf16) = if max_leaf >= 7 {
+            let l7_0 = __cpuid_count(7, 0);
+            let avx2 = l7_0.ebx & (1 << 5) != 0;
+            let zmm_ok = (xcr0 & 0b1110_0110) == 0b1110_0110;
+            let avx512f = zmm_ok && (l7_0.ebx & (1 << 16) != 0);
+            let avx512bw = avx512f && (l7_0.ebx & (1 << 30) != 0);
+            let avx512vl = avx512f && (l7_0.ebx & (1 << 31) != 0);
+            let avx512vnni = avx512f && (l7_0.ecx & (1 << 11) != 0);
+            let avx512bf16 =
+                avx512f && l7_0.eax >= 1 && (__cpuid_count(7, 1).eax & (1 << 5) != 0);
+            (avx2, avx512f, avx512bw, avx512vl, avx512vnni, avx512bf16)
+        } else {
+            (false, false, false, false, false, false)
+        };
+        CpuFeatures {
+            avx: true,
+            avx2,
+            fma,
+            f16c,
+            avx512f,
+            avx512bw,
+            avx512vl,
+            avx512bf16,
+            avx512vnni,
+            ..CpuFeatures::default()
+        }
+    }
+    #[cfg(target_arch = "x86")]
     CpuFeatures {
         avx: std::is_x86_feature_detected!("avx"),
         avx2: std::is_x86_feature_detected!("avx2"),

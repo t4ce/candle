@@ -653,6 +653,12 @@ impl GgmlType for BlockQ8_0 {
 
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if has_avx2_fma() {
+                unsafe { super::avx::quantize_row_q8_0(xs, ys) };
+                return;
+            }
+
             let k = xs.len();
             debug_assert!(
                 k.is_multiple_of(Self::BLCK_SIZE),
@@ -2357,6 +2363,12 @@ impl GgmlType for BlockQ8K {
     fn from_float(xs: &[f32], ys: &mut [Self]) {
         #[cfg(target_feature = "neon")]
         return super::neon::quantize_row_q8k(xs, ys);
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            unsafe { super::avx::quantize_row_q8k(xs, ys) };
+            return;
+        }
 
         let k = xs.len();
         debug_assert!(

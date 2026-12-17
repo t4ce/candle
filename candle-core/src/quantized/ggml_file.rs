@@ -167,6 +167,19 @@ pub fn qtensor_from_ggml(
             from_raw_data::<k_quants::BlockQ5_1>(raw_data, size_in_bytes, dims, device)
         }
         GgmlDType::Q8_0 => {
+            #[cfg(target_arch = "x86_64")]
+            if matches!(device, Device::Cpu) {
+                if let [n, k] = *dims.as_slice() {
+                    if super::repack_x86::can_prepack_q8_0(n, k) {
+                        let packed = super::repack_x86::PackedQ8_0::from_raw_bytes(
+                            &raw_data[..size_in_bytes],
+                            n,
+                            k,
+                        );
+                        return super::QTensor::new(QStorage::Cpu(Box::new(packed)), dims);
+                    }
+                }
+            }
             from_raw_data::<k_quants::BlockQ8_0>(raw_data, size_in_bytes, dims, device)
         }
         GgmlDType::Q2K => {

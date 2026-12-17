@@ -244,15 +244,35 @@ impl QStorage {
 
     fn data(&self) -> Result<Cow<'_, [u8]>> {
         match self {
-            QStorage::Cpu(storage) => {
-                let data_ptr = storage.as_ptr();
-                let size_in_bytes = storage.storage_size_in_bytes();
-                let data = unsafe { std::slice::from_raw_parts(data_ptr, size_in_bytes) };
-                Ok(Cow::from(data))
-            }
+            QStorage::Cpu(storage) => Ok(storage.raw_data()),
             QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
             QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
         }
+    }
+
+    pub fn packed_q8_0_bytes(&self) -> Option<&[u8]> {
+        match self {
+            QStorage::Cpu(storage) => storage.packed_q8_0_bytes(),
+            QStorage::Cuda(_) | QStorage::Metal(_) => None,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn maybe_prepack_cpu(self, shape: &Shape) -> Self {
+        if let Self::Cpu(storage) = &self {
+            if storage.dtype() == GgmlDType::Q8_0 && storage.packed_q8_0_bytes().is_none() {
+                if let [n, k] = *shape.dims() {
+                    if repack_x86::can_prepack_q8_0(n, k) {
+                        return Self::Cpu(Box::new(repack_x86::PackedQ8_0::from_storage(
+                            storage.as_ref(),
+                            n,
+                            k,
+                        )));
+                    }
+                }
+            }
+        }
+        self
     }
 
     pub fn device_ptr(&self) -> Result<*const u8> {
@@ -434,6 +454,15 @@ pub trait QuantizedType: Send + Sync {
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
     fn storage_size_in_bytes(&self) -> usize;
     fn as_ptr(&self) -> *const u8;
+    fn raw_data(&self) -> Cow<'_, [u8]> {
+        let data_ptr = self.as_ptr();
+        let size_in_bytes = self.storage_size_in_bytes();
+        let data = unsafe { std::slice::from_raw_parts(data_ptr, size_in_bytes) };
+        Cow::Borrowed(data)
+    }
+    fn packed_q8_0_bytes(&self) -> Option<&[u8]> {
+        None
+    }
     fn block_size(&self) -> usize;
     #[allow(clippy::wrong_self_convention)]
     fn from_float(&mut self, xs: &[f32]);
@@ -537,11 +566,17 @@ impl QTensor {
     pub fn new<S: Into<Shape>>(storage: QStorage, shape: S) -> Result<Self> {
         let shape = shape.into();
         check_shape(&shape, storage.block_size())?;
+        #[cfg(target_arch = "x86_64")]
+        let storage = storage.maybe_prepack_cpu(&shape);
         Ok(Self {
             storage,
             shape,
             repacked_qs: repack::PackedCache::new(),
         })
+    }
+
+    pub fn packed_q8_0_bytes(&self) -> Option<&[u8]> {
+        self.storage.packed_q8_0_bytes()
     }
 
     pub fn quantize(src: &Tensor, dtype: GgmlDType) -> Result<Self> {
@@ -558,6 +593,8 @@ impl QTensor {
         }
         let mut storage = src.device().qzeros(elem_count, dtype)?;
         storage.quantize(&src.storage())?;
+        #[cfg(target_arch = "x86_64")]
+        let storage = storage.maybe_prepack_cpu(shape);
         Ok(Self {
             storage,
             shape: shape.clone(),
@@ -667,6 +704,8 @@ impl QTensor {
         // storage is on the `dev`, src is on `cpu`
         let mut storage = dev.qzeros(elem_count, dtype)?;
         storage.quantize_onto(&src.storage())?;
+        #[cfg(target_arch = "x86_64")]
+        let storage = storage.maybe_prepack_cpu(shape);
         Ok(Self {
             storage,
             shape: shape.clone(),
