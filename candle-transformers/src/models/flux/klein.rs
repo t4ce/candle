@@ -765,6 +765,13 @@ impl LastLayer {
     }
 }
 
+/// Step-invariant per-generation DiT inputs (see [`Flux2Klein::prepare_context`]).
+#[derive(Debug, Clone)]
+pub struct KleinContext {
+    pub pe: Tensor,
+    pub txt: Tensor,
+}
+
 /// Quantized FLUX.2 [klein] 4B rectified-flow DiT backbone.
 #[derive(Debug, Clone)]
 pub struct Flux2Klein {
@@ -829,20 +836,48 @@ impl Flux2Klein {
         txt: &Tensor,
         txt_ids: &Tensor,
         timesteps: &Tensor,
+        on_progress: F,
+    ) -> Result<Tensor>
+    where
+        F: FnMut(&str, usize, usize),
+    {
+        let ctx = self.prepare_context(img_ids, txt, txt_ids)?;
+        self.forward_prepared(img, &ctx, timesteps, on_progress)
+    }
+
+    /// Computes the parts of a forward pass that do not depend on the latent or
+    /// the timestep (RoPE table and `txt_in` projection). Build once per
+    /// generation and reuse across all denoise steps.
+    pub fn prepare_context(
+        &self,
+        img_ids: &Tensor,
+        txt: &Tensor,
+        txt_ids: &Tensor,
+    ) -> Result<KleinContext> {
+        if txt.rank() != 3 {
+            candle::bail!("unexpected shape for txt {:?}", txt.shape())
+        }
+        let pe = Tensor::cat(&[txt_ids, img_ids], 1)?.apply(&self.pe_embedder)?;
+        let txt = txt.apply(&self.txt_in)?;
+        Ok(KleinContext { pe, txt })
+    }
+
+    pub fn forward_prepared<F>(
+        &self,
+        img: &Tensor,
+        ctx: &KleinContext,
+        timesteps: &Tensor,
         mut on_progress: F,
     ) -> Result<Tensor>
     where
         F: FnMut(&str, usize, usize),
     {
-        if txt.rank() != 3 {
-            candle::bail!("unexpected shape for txt {:?}", txt.shape())
-        }
         if img.rank() != 3 {
             candle::bail!("unexpected shape for img {:?}", img.shape())
         }
         let dtype = img.dtype();
-        let pe = Tensor::cat(&[txt_ids, img_ids], 1)?.apply(&self.pe_embedder)?;
-        let mut txt = txt.apply(&self.txt_in)?;
+        let pe = &ctx.pe;
+        let mut txt = ctx.txt.clone();
         let mut img = img.apply(&self.img_in)?;
 
         let vec_ = timestep_embedding(timesteps, 256, dtype)?.apply(&self.time_in)?;
@@ -856,14 +891,14 @@ impl Flux2Klein {
         on_progress("embed", 0, total_blocks);
 
         for (idx, block) in self.double_blocks.iter().enumerate() {
-            (img, txt) = block.forward(&img, &txt, &double_mod_img, &double_mod_txt, &pe)?;
+            (img, txt) = block.forward(&img, &txt, &double_mod_img, &double_mod_txt, pe)?;
             on_progress("double", idx + 1, double_len);
         }
 
         let txt_len = txt.dim(1)?;
         let mut hidden = Tensor::cat(&[&txt, &img], 1)?;
         for (idx, block) in self.single_blocks.iter().enumerate() {
-            hidden = block.forward(&hidden, &single_mod, &pe)?;
+            hidden = block.forward(&hidden, &single_mod, pe)?;
             on_progress("single", idx + 1, single_len);
         }
 

@@ -1787,41 +1787,54 @@ mod q8_vnni {
         }
     }
 
-    // Main GEMM kernel (MT=4, 5, 6): keeps all 2*MT integer accumulators (up to 12 YMMs) +
-    // w0, w1, a (3 YMMs) = 15 YMMs live in the 8-step vpdpbusd loop with zero stack spills,
-    // folding once per 32 K-values into an aligned L1 buffer.
+    // Main GEMM kernel (MT=4, 5, 6): hoists the full K-block loop to eliminate
+    // per-block call overhead and pointer-array rebuilds. Keeps all 2*MT integer
+    // accumulators (up to 12 YMMs) + w0, w1, a (3 YMMs) = 15 YMMs live in the
+    // 8-step vpdpbusd loop with zero stack spills, folding once per 32 K-values
+    // into an aligned L1 buffer passed via raw pointer so LLVM does not hoist
+    // facc into YMMs across the inner loop.
     #[inline(never)]
     #[target_feature(enable = "avx2,avxvnni,fma,f16c")]
-    unsafe fn dot32_vnni<const MT: usize>(
-        tile: &TileQ8_0,
-        act_ptrs: &[*const i32; MT],
-        facc: &mut FAcc<MT>,
-        act_meta: &[(f32, f32); MT],
+    unsafe fn dot_kb_vnni<const MT: usize>(
+        mut t_ptr: *const TileQ8_0,
+        mut act_rows: [*const ActQ8_0; MT],
+        kb: usize,
+        facc_ptr: *mut f32,
     ) {
-        let mut isum = [[_mm256_setzero_si256(); 2]; MT];
-        for g4 in 0..8 {
-            let w0 = _mm256_load_si256(tile.qs.as_ptr().add(g4 * 64) as *const __m256i);
-            let w1 = _mm256_load_si256(tile.qs.as_ptr().add(g4 * 64 + 32) as *const __m256i);
-            for i in 0..MT {
-                let a = _mm256_set1_epi32(*act_ptrs[i].add(g4));
-                isum[i][0] = _mm256_dpbusd_avx_epi32(isum[i][0], w0, a);
-                isum[i][1] = _mm256_dpbusd_avx_epi32(isum[i][1], w1, a);
+        for b in 0..kb {
+            if b + 2 < kb {
+                _mm_prefetch(t_ptr.add(2) as *const i8, _MM_HINT_T0);
             }
-        }
-        let dw0 = _mm256_cvtph_ps(_mm_load_si128(tile.d.as_ptr() as *const __m128i));
-        let dw1 = _mm256_cvtph_ps(_mm_load_si128(tile.d.as_ptr().add(8) as *const __m128i));
-        for i in 0..MT {
-            let ad = _mm256_set1_ps(act_meta[i].0);
-            let bs = _mm256_set1_ps(act_meta[i].1);
-            let f0 = _mm256_sub_ps(_mm256_cvtepi32_ps(isum[i][0]), bs);
-            let f1 = _mm256_sub_ps(_mm256_cvtepi32_ps(isum[i][1]), bs);
-            let c0 = _mm256_load_ps(facc.0[i].as_ptr());
-            let c1 = _mm256_load_ps(facc.0[i].as_ptr().add(8));
-            _mm256_store_ps(facc.0[i].as_mut_ptr(), _mm256_fmadd_ps(f0, _mm256_mul_ps(dw0, ad), c0));
-            _mm256_store_ps(
-                facc.0[i].as_mut_ptr().add(8),
-                _mm256_fmadd_ps(f1, _mm256_mul_ps(dw1, ad), c1),
-            );
+            let tile = &*t_ptr;
+            let mut isum = [[_mm256_setzero_si256(); 2]; MT];
+            for g4 in 0..8 {
+                let w0 = _mm256_load_si256(tile.qs.as_ptr().add(g4 * 64) as *const __m256i);
+                let w1 = _mm256_load_si256(tile.qs.as_ptr().add(g4 * 64 + 32) as *const __m256i);
+                for i in 0..MT {
+                    let a = _mm256_set1_epi32(*((*act_rows[i]).qs.as_ptr() as *const i32).add(g4));
+                    isum[i][0] = _mm256_dpbusd_avx_epi32(isum[i][0], w0, a);
+                    isum[i][1] = _mm256_dpbusd_avx_epi32(isum[i][1], w1, a);
+                }
+            }
+            let dw0 = _mm256_cvtph_ps(_mm_load_si128(tile.d.as_ptr() as *const __m128i));
+            let dw1 = _mm256_cvtph_ps(_mm_load_si128(tile.d.as_ptr().add(8) as *const __m128i));
+            for i in 0..MT {
+                let act = &*act_rows[i];
+                let ad = _mm256_set1_ps(act.d);
+                let bs = _mm256_set1_ps(act.bsum128);
+                let f0 = _mm256_sub_ps(_mm256_cvtepi32_ps(isum[i][0]), bs);
+                let f1 = _mm256_sub_ps(_mm256_cvtepi32_ps(isum[i][1]), bs);
+                let row_ptr = facc_ptr.add(i * TILE_N);
+                let c0 = _mm256_load_ps(row_ptr);
+                let c1 = _mm256_load_ps(row_ptr.add(8));
+                _mm256_store_ps(row_ptr, _mm256_fmadd_ps(f0, _mm256_mul_ps(dw0, ad), c0));
+                _mm256_store_ps(
+                    row_ptr.add(8),
+                    _mm256_fmadd_ps(f1, _mm256_mul_ps(dw1, ad), c1),
+                );
+                act_rows[i] = act_rows[i].add(1);
+            }
+            t_ptr = t_ptr.add(1);
         }
     }
 
@@ -1837,19 +1850,11 @@ mod q8_vnni {
     ) {
         let mut facc = FAcc([[0.0f32; TILE_N]; MT]);
         let t_base = tiles.as_ptr().add(nt * kb);
-        let mut act_ptrs = [std::ptr::null::<i32>(); MT];
-        let mut act_meta = [(0.0f32, 0.0f32); MT];
-        for b in 0..kb {
-            if b + 2 < kb {
-                _mm_prefetch(t_base.add(b + 2) as *const i8, _MM_HINT_T0);
-            }
-            for i in 0..MT {
-                let act = &*lhs_q.as_ptr().add((m0 + i) * kb + b);
-                act_ptrs[i] = act.qs.as_ptr() as *const i32;
-                act_meta[i] = (act.d, act.bsum128);
-            }
-            dot32_vnni::<MT>(&*t_base.add(b), &act_ptrs, &mut facc, &act_meta);
+        let mut act_rows = [std::ptr::null::<ActQ8_0>(); MT];
+        for i in 0..MT {
+            act_rows[i] = lhs_q.as_ptr().add((m0 + i) * kb);
         }
+        dot_kb_vnni::<MT>(t_base, act_rows, kb, facc.0.as_mut_ptr().cast::<f32>());
         for i in 0..MT {
             let out = dst_ptr.add((m0 + i) * n + nt * TILE_N);
             _mm256_storeu_ps(out, _mm256_load_ps(facc.0[i].as_ptr()));
